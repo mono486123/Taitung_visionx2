@@ -3,7 +3,7 @@ import numpy as np
 import json
 import time
 import paho.mqtt.client as mqtt
-
+from boxmot import ByteTrack
 # ──────────────────────────────────────────────
 # 設定載入
 # ──────────────────────────────────────────────
@@ -112,6 +112,15 @@ def run_monitor(cap: cv2.VideoCapture, points: np.ndarray, mqtt_client: mqtt.Cli
     ROI_POINTS = points  
     # 核心優化：改用我們寫的純 ONNX 推論器
     model = YOLONonPyTorch('yolo11n.onnx')
+
+
+    # 1. 關鍵：初始化 ByteTrack 追蹤器
+    tracker = ByteTrack(
+        track_thresh=0.15,  # 低於這個分數的框會進入第二階段關聯（對應你的 conf_threshold）
+        match_thresh=0.8,   # 軌跡關聯門檻
+        track_buffer=30,    # 物件消失後，保留幾幀（Frame）的記憶？30幀在 30fps 下等於幫你撐 1 秒
+        frame_rate=30
+    )
     
     start_time = None
     is_alert_sent = False
@@ -146,7 +155,7 @@ def run_monitor(cap: cv2.VideoCapture, points: np.ndarray, mqtt_client: mqtt.Cli
         adjusted_frame = cv2.convertScaleAbs(frame, alpha=current_alpha, beta=current_beta)
         
         # 呼叫 ONNX 進行偵測
-        raw_detections = model.detect(adjusted_frame, conf_threshold=0.15)
+        raw_detections = model.detect(adjusted_frame,conf_threshold=0.15, iou_threshold=0.8)
         
         # 進行過濾：只留中心點在 ROI 內的目標
         detections = []
