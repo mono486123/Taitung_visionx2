@@ -1,22 +1,22 @@
 {
     "camera_name": "Taitung_Intersection_01",
-    "stream_url": "https://trafficvideo.ttcpb.gov.tw/9e79f5d0",
+    "stream_url": "https://trafficvideo.ttcpb.gov.tw/7847ac3c",
     "roi_points": [
         [
-            336,
-            222
+            437,
+            166
         ],
         [
-            458,
-            237
+            312,
+            263
         ],
         [
-            513,
-            133
+            216,
+            235
         ],
         [
-            431,
-            122
+            405,
+            134
         ]
     ],
     "threshold_seconds": 3.0

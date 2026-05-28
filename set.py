@@ -1,10 +1,10 @@
 import cv2
-import json``
+import json
 import os
 
 # 設定檔名稱
 CONFIG_FILE = "config.json"
-stream_url = "https://trafficvideo.ttcpb.gov.tw/9e79f5d0"
+stream_url = "https://trafficvideo.ttcpb.gov.tw/7847ac3c"#https://cctvatis1.ntpc.gov.tw/hls/C000012/live.m3u8
 points = []
 
 def click_event(event, x, y, flags, params):

@@ -3,7 +3,9 @@ import numpy as np
 import json
 import time
 import paho.mqtt.client as mqtt
-from boxmot import ByteTrack
+from boxmot.trackers.bytetrack.bytetrack import ByteTrack
+import threading
+from queue import Queue
 # ──────────────────────────────────────────────
 # 設定載入
 # ──────────────────────────────────────────────
@@ -23,9 +25,8 @@ def load_config():
 MQTT_BROKER = "broker.emqx.io"
 MQTT_TOPIC  = "taitung/vision/alert"
 
-# COCO 資料集的類別 ID 映射 (ONNX 輸出為 ID，需手動對應)
-# 0: person, 2: car, 3: motorcycle, 5: bus, 7: truck
-TARGET_CLASSES = {0: 'person', 2: 'car', 3: 'motorcycle', 5: 'bus', 7: 'truck'}
+# 將原來的 TARGET_CLASSES 改為：
+TARGET_CLASSES = { 2: 'car', 3: 'motorcycle'}
 
 def create_mqtt_client():
     client = mqtt.Client()
@@ -37,135 +38,272 @@ def create_mqtt_client():
         print("[MQTT] 連線失敗，將以離線模式繼續執行")
     return client
 
-
 # ──────────────────────────────────────────────
 # ONNX 模型初始化與推論工具
 # ──────────────────────────────────────────────
 class YOLONonPyTorch:
-    """純 ONNX 推論類別，完全不依賴 PyTorch 與 ultralytics 框架"""
+    """純 ONNX 局部特寫推論類別，整合 Letterbox 補邊防變形技術，專殺微小/背光機車"""
     def __init__(self, onnx_path):
         import onnxruntime as ort
-        # 建立 ONNX 推論會話，強制使用 CPU 執行
-        self.session = ort.InferenceSession(onnx_path, providers=['CPUExecutionProvider'])
+        # 💡 優先啟用 NVIDIA GPU 加速，若失敗則自動退回 CPU
+        self.session = ort.InferenceSession(
+            onnx_path, 
+            providers=['CUDAExecutionProvider', 'CPUExecutionProvider']
+        )
         self.input_name = self.session.get_inputs()[0].name
-        self.input_shape = self.session.get_inputs()[0].shape  # 通常是 [1, 3, 640, 640]
+        self.clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
         
-    def preprocess(self, frame):
-        """將 OpenCV 的圖片格式化為 ONNX 要求的 [1, 3, 640, 640] 浮動點數張量"""
-        h, w = frame.shape[:2]
-        # 縮放到 YOLO 標準尺寸
-        blob = cv2.resize(frame, (640, 640))
-        # BGR 轉 RGB, 歸一化到 0~1
+    def detect(self, frame, roi_points, conf_threshold=0.15, iou_threshold=0.6):
+        fh, fw = frame.shape[:2]
+        rx, ry, rw, rh = cv2.boundingRect(roi_points)
+        
+        # 1. 抓取 ROI 周圍環境邊緣 (Padding)，保留上下文脈絡
+        padding = 40
+        x1_crop = max(0, rx - padding)
+        y1_crop = max(0, ry - padding)
+        x2_crop = min(fw, rx + rw + padding)
+        y2_crop = min(fh, ry + rh + padding)
+        
+        crop = frame[y1_crop:y2_crop, x1_crop:x2_crop]
+        ch, cw = crop.shape[:2]
+        if ch == 0 or cw == 0:
+            return []
+            
+        # 2. Letterbox 技術：建立正方形黑底畫布，將裁切圖置中，徹底根治拉伸變形
+        max_dim = max(ch, cw)
+        canvas = np.zeros((max_dim, max_dim, 3), dtype=np.uint8)
+        dx = (max_dim - cw) // 2
+        dy = (max_dim - ch) // 2
+        canvas[dy:dy+ch, dx:dx+cw] = crop
+        
+        # 3. 縮放至 640x640 送入 ONNX 引擎
+        blob = cv2.resize(canvas, (640, 640))
         blob = blob[:, :, ::-1].astype(np.float32) / 255.0
-        # HWC 轉 CHW (高度/寬度/通道 轉 通道/高度/寬度)
         blob = np.transpose(blob, (2, 0, 1))
-        # 增加 Batch 維度 -> [1, 3, 640, 640]
         blob = np.expand_dims(blob, axis=0)
-        return blob, w, h
-
-    def detect(self, frame, conf_threshold=0.15):
-        """執行推論並解析 Bounding Box"""
-        blob, orig_w, orig_h = self.preprocess(frame)
+        
         outputs = self.session.run(None, {self.input_name: blob})
+        output = np.squeeze(outputs[0])  # 矩陣形狀 (84, 8400)
         
-        # 解析 YOLO11 輸出格式 [1, 84, 8400] -> [84, 8400]
-        output = np.squeeze(outputs[0]) 
+        boxes = output[:4, :].T          
+        scores = output[4:, :].T         
         
-        # 轉置為 [8400, 84] 方便依序處理每個 bounding box
-        output = np.transpose(output, (1, 0)) 
+        class_ids = np.argmax(scores, axis=1)
+        confidences = np.max(scores, axis=1)
+        
+        # 向量化過濾門檻
+        mask = (confidences >= conf_threshold) & np.isin(class_ids, list(TARGET_CLASSES.keys()))
+        
+        filtered_boxes = boxes[mask]
+        filtered_confs = confidences[mask]
+        filtered_ids = class_ids[mask]
+        
+        nms_boxes = []
+        confidences_list = []
+        class_ids_list = []
+        
+        # 4. 座標逆向還原：從 640x640 -> 正方形畫布 -> 裁切圖 -> 原始 1080p 大圖
+        for box, conf, cls_id in zip(filtered_boxes, filtered_confs, filtered_ids):
+            xc, yc, bw, bh = box
+            
+            # 還原至 max_dim 畫布
+            x1_cv = (xc - bw / 2) / 640 * max_dim
+            y1_cv = (yc - bh / 2) / 640 * max_dim
+            x2_cv = (xc + bw / 2) / 640 * max_dim
+            y2_cv = (yc + bh / 2) / 640 * max_dim
+            
+            # 扣除黑邊偏移量並加上大圖座標偏移
+            x1_orig = int(x1_cv - dx + x1_crop)
+            y1_orig = int(y1_cv - dy + y1_crop)
+            x2_orig = int(x2_cv - dx + x1_crop)
+            y2_orig = int(y2_cv - dy + y1_crop)
+            
+            # 邊界安全防護
+            x1_orig = max(0, min(fw, x1_orig))
+            y1_orig = max(0, min(fh, y1_orig))
+            x2_orig = max(0, min(fw, x2_orig))
+            y2_orig = max(0, min(fh, y2_orig))
+            
+            nms_boxes.append([x1_orig, y1_orig, x2_orig - x1_orig, y2_orig - y1_orig])
+            confidences_list.append(float(conf))
+            class_ids_list.append(int(cls_id))
+            
+        indices = cv2.dnn.NMSBoxes(nms_boxes, confidences_list, conf_threshold, iou_threshold)
         
         detections = []
-        
-        for row in output:
-            # 取得 80 個類別中信心度最高的
-            classes_scores = row[4:]
-            class_id = np.argmax(classes_scores)
-            confidence = classes_scores[class_id]
-            
-            if confidence >= conf_threshold and class_id in TARGET_CLASSES:
-                # 提取中心點與寬高 (比例格式)
-                xc, yc, w, h = row[0], row[1], row[2], row[3]
-                
-                # 計算出傳統的 xyxy 座標並還原回原圖尺寸
-                x1 = int((xc - w / 2) / 640 * orig_w)
-                y1 = int((yc - h / 2) / 640 * orig_h)
-                x2 = int((xc + w / 2) / 640 * orig_w)
-                y2 = int((yc + h / 2) / 640 * orig_h)
-                
-                detections.append(([x1, y1, x2, y2], TARGET_CLASSES[class_id]))
+        if len(indices) > 0:
+            for i in indices.flatten():
+                x, y, bw, bh = nms_boxes[i]
+                detections.append(([x, y, x + bw, y + bh], confidences_list[i], class_ids_list[i]))
                 
         return detections
 
 
+
+
+
+        
 def box_center_in_roi(box_xyxy, points: np.ndarray) -> bool:
-    """判斷 bounding box 底部中心點是否落在 ROI 多邊形內。"""
     x1, y1, x2, y2 = box_xyxy
     cx = int((x1 + x2) / 2)
-    cy = int(y2)   # 底部中心對車輛/行人更準確
+    cy = int((y1 + y2) / 2)
     return cv2.pointPolygonTest(points, (cx, cy), False) >= 0
+
+
+
+
+class VideoStream:
+    def __init__(self, cap):
+        self.cap = cap
+        self.queue = Queue(maxsize=3)  # 限制緩衝區大小，防止記憶體暴漲
+        self.stopped = False
+
+    def start(self):
+        t = threading.Thread(target=self.update, args=())
+        t.daemon = True
+        t.start()
+        return self
+
+    def update(self):
+        while not self.stopped:
+            ret, frame = self.cap.read()
+            if not ret:
+                self.stopped = True
+                break
+            
+            # 如果佇列滿了，彈出舊的，塞入最新鮮的影格（避免堆積延遲）
+            if self.queue.full():
+                try:
+                    self.queue.get_nowait()
+                except Exception:
+                    pass
+            self.queue.put(frame)
+
+    def read(self):
+        if self.queue.empty():
+            return False, None
+        return True, self.queue.get()
+
+    def stop(self):
+        self.stopped = True
 
 
 # ──────────────────────────────────────────────
 # 主監控迴圈
 # ──────────────────────────────────────────────
 def run_monitor(cap: cv2.VideoCapture, points: np.ndarray, mqtt_client: mqtt.Client):
+    # ── 1. 初始化與追蹤記憶庫 ──
     ROI_POINTS = points  
-    # 核心優化：改用我們寫的純 ONNX 推論器
+    track_memory = {}  # 用 Track ID 當 Key：{track_id: {"xyxy": ..., "class_id": ..., "last_seen": ...}}
+    STATIC_MEMORY_SECONDS = 5.0
+    
     model = YOLONonPyTorch('yolo11n.onnx')
-
-
-    # 1. 關鍵：初始化 ByteTrack 追蹤器
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(8, 8))
+    
+    # 初始化 ByteTrack 追蹤器
     tracker = ByteTrack(
-        track_thresh=0.15,  # 低於這個分數的框會進入第二階段關聯（對應你的 conf_threshold）
-        match_thresh=0.8,   # 軌跡關聯門檻
-        track_buffer=30,    # 物件消失後，保留幾幀（Frame）的記憶？30幀在 30fps 下等於幫你撐 1 秒
-        frame_rate=30
+        track_thresh=0.10,   # 降低門檻捕捉低信心物件
+        match_thresh=0.95,   # 提高重疊匹配度
+        track_buffer=90      # 記憶緩衝拉長到 3 秒
     )
+    
+    stream = VideoStream(cap).start()
+    time.sleep(1.0)  # 給執行緒一點時間緩衝抓圖
     
     start_time = None
     is_alert_sent = False
     ALERT_DELAY = 3.0
 
-    last_check_time = 0
-    current_alpha = 1.0  
-    current_beta = 0     
-
     while True:
-        ret, frame = cap.read()
+        ret, frame = stream.read()
         if not ret:
-            break
+            time.sleep(0.005)
+            continue
 
-        now = time.time()
-        # 每 2 秒重新計算一次亮度參數
-        if now - last_check_time > 2.0:
-            gray = cv2.cvtColor(frame, cv2.COLOR_BGR2GRAY)
-            brightness = np.mean(gray)
+        # 應用 CLAHE 解決嚴重背光與模糊
+        lab = cv2.cvtColor(frame, cv2.COLOR_BGR2Lab)
+        l, a, b = cv2.split(lab)
+        cl = clahe.apply(l)
+        limg = cv2.merge((cl, a, b))
+        enhanced_frame = cv2.cvtColor(limg, cv2.COLOR_Lab2BGR)
+        frame = enhanced_frame
+
+        # 進行 YOLO 原生偵測
+        raw_detections = model.detect(frame, ROI_POINTS, conf_threshold=0.10, iou_threshold=0.6)    
+        current_time = time.time()
+
+        # 建立 ByteTrack 輸入格式
+        bboxes_list = []
+        for xyxy, conf, class_id in raw_detections:
+            bboxes_list.append([xyxy[0], xyxy[1], xyxy[2], xyxy[3], conf, class_id])
             
-            if brightness < 60:
-                current_alpha, current_beta = 1.8, 50
-            elif brightness < 120:
-                current_alpha, current_beta = 1.3, 20
+        # 更新 ByteTrack
+        if len(bboxes_list) > 0:
+            tracks = tracker.update(np.array(bboxes_list, dtype=np.float32), frame)
+        else:
+            tracks = tracker.update(np.empty((0, 6), dtype=np.float32), frame)
+
+        # ── 2. 替換為整個 Track ID 記憶邏輯 ──
+        # 2-1. 用 ByteTrack 的結果更新記憶庫（車輛移動時座標會被帶走，不留殘影）
+        # 2-1. 用 ByteTrack 的結果更新記憶庫
+        for track in tracks:
+            x1, y1, x2, y2, track_id, class_id = track[:6]
+            xyxy = [int(x1), int(y1), int(x2), int(y2)]
+            
+            # 💡 關鍵修復：如果追蹤器顯示這輛車的最新位置已經「不在」待轉區內
+            # 代表它是路過開走，立刻將其從記憶庫中剔除，絕不留殘影倒數！
+            if not box_center_in_roi(xyxy, ROI_POINTS):
+                if int(track_id) in track_memory:
+                    del track_memory[int(track_id)]
             else:
-                current_alpha, current_beta = 1.0, 0
-                
-            last_check_time = now
-            print(f"[系統] 環境亮度偵測：{int(brightness)}，調整參數至：a={current_alpha}")
-    
-        # 自適應影像強化
-        adjusted_frame = cv2.convertScaleAbs(frame, alpha=current_alpha, beta=current_beta)
-        
-        # 呼叫 ONNX 進行偵測
-        raw_detections = model.detect(adjusted_frame,conf_threshold=0.15, iou_threshold=0.8)
-        
-        # 進行過濾：只留中心點在 ROI 內的目標
+                # 還在區內，才持續更新或寫入記憶庫
+                track_memory[int(track_id)] = {
+                    "xyxy": xyxy,
+                    "class_id": int(class_id),
+                    "last_seen": current_time
+                }
+
+        # 2-2. 清除「追蹤器已確認消失」超過 5 秒的過期記憶，防止記憶體暴漲
+        expired_ids = [
+            tid for tid, data in track_memory.items()
+            if current_time - data["last_seen"] > STATIC_MEMORY_SECONDS
+        ]
+        for tid in expired_ids:
+            del track_memory[tid]
+
+        # ── 3. 空間佔用判定（記憶庫查核 ＋ 原生偵測兜底） ──
         detections = []
         is_occupied = False
-        for xyxy, cls_name in raw_detections:
-            if box_center_in_roi(xyxy, ROI_POINTS):
+        
+        # 3-1. 改為查記憶庫（靜止車輛 ID 持續存在 -> 持續觸發）
+        for tid, data in track_memory.items():
+            if box_center_in_roi(data["xyxy"], ROI_POINTS):
                 is_occupied = True
-                detections.append((xyxy, cls_name))
+                break
 
-        # 3秒判定與 MQTT 告警邏輯
+        # 3-2. 原生偵測補底保險（不寫入記憶庫，只當這一影格的即時補丁）
+        if not is_occupied:
+            for xyxy, conf, class_id in raw_detections:
+                if box_center_in_roi(xyxy, ROI_POINTS):
+                    is_occupied = True
+                    break
+
+        # ── 4. 畫面上顯示與視覺化整理 ──
+        # 蒐集當前畫面上需要繪製的標籤框（若有 Track ID 就顯示 ID，若跟丟但判定佔用則顯示 Static）
+        for track in tracks:
+            x1, y1, x2, y2, track_id, class_id = track[:6]
+            xyxy = [int(x1), int(y1), int(x2), int(y2)]
+            if box_center_in_roi(xyxy, ROI_POINTS):
+                cls_name = TARGET_CLASSES.get(int(class_id), 'unknown')
+                detections.append((xyxy, f"{cls_name} #{int(track_id)}"))
+
+        if is_occupied and len(detections) == 0:
+            for tid, data in track_memory.items():
+                if box_center_in_roi(data["xyxy"], ROI_POINTS):
+                    cls_name = TARGET_CLASSES.get(int(data["class_id"]), 'unknown')
+                    detections.append((data["xyxy"], f"{cls_name} (Static)"))
+
+        # ── 5. 獨立的 3 秒判定與 MQTT 告警邏輯 ──
         if is_occupied:
             if start_time is None:
                 start_time = time.time()
@@ -174,7 +312,7 @@ def run_monitor(cap: cv2.VideoCapture, points: np.ndarray, mqtt_client: mqtt.Cli
             elapsed = time.time() - start_time
 
             if elapsed >= ALERT_DELAY:
-                color = (0, 0, 255)   # 紅：超時警報
+                color = (0, 0, 255)   # 🚨 紅框（觸發警報）
                 if not is_alert_sent:
                     payload = {
                         "status":   "ALERT",
@@ -182,21 +320,20 @@ def run_monitor(cap: cv2.VideoCapture, points: np.ndarray, mqtt_client: mqtt.Cli
                         "time":     time.strftime("%Y-%m-%d %H:%M:%S"),
                     }
                     mqtt_client.publish(MQTT_TOPIC, json.dumps(payload))
-                    print(f"[{time.strftime('%H:%M:%S')}] 🚨 警報觸發！已發送 MQTT → topic: {MQTT_TOPIC}")
-                    print(f"    payload: {json.dumps(payload)}")
+                    print(f"[{time.strftime('%H:%M:%S')}] 🚨 警報觸發！已發送 MQTT")
                     is_alert_sent = True
             else:
-                color = (0, 255, 255)  # 黃：有人但未達門檻
+                color = (0, 255, 255)  # 🟡 黃框（留滯中）
         else:
             if start_time is not None:
                 print(f"[{time.strftime('%H:%M:%S')}] 🟢 物件離開待轉區")
             start_time = None
-            color = (0, 255, 0)   # 綠：淨空
+            color = (0, 255, 0)   # 🟢 綠框（淨空）
             if is_alert_sent:
                 print(f"[{time.strftime('%H:%M:%S')}] ✅ 警報解除，區域已淨空")
                 is_alert_sent = False
 
-        # 視覺化繪製 (Docker 容器內因 headless 不會彈出視窗，但保留程式碼供單機測試)
+        # 繪製畫面
         label = "ALERT" if is_alert_sent else ("WAITING" if is_occupied else "CLEAR")
         cv2.polylines(frame, [ROI_POINTS], True, color, 3)
         cv2.putText(frame, label, (50, 50), cv2.FONT_HERSHEY_SIMPLEX, 1, color, 2)
@@ -204,14 +341,14 @@ def run_monitor(cap: cv2.VideoCapture, points: np.ndarray, mqtt_client: mqtt.Cli
             cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
             cv2.putText(frame, cls_name, (x1, y1 - 8), cv2.FONT_HERSHEY_SIMPLEX, 0.6, color, 2)
 
-        # 這裡的 imshow 在 Docker 執行時會被自動忽略，不會報錯
-        # 但在 WSL 本地測試時可以開起來看
         try:
             cv2.imshow('YOLO Smart Monitor', frame)
             if cv2.waitKey(1) & 0xFF == ord('q'):
                 break
         except Exception:
             pass
+
+
 
 
 # ──────────────────────────────────────────────
@@ -221,7 +358,7 @@ if __name__ == "__main__":
     url, ROI_POINTS = load_config()
     mqtt_client = create_mqtt_client()
     cap = cv2.VideoCapture(url)
-    print("[系統] 啟動純 ONNX 監控引擎...")
+    print("[系統] 啟動純 ONNX 監控引擎 (已整合 NMS 0.8 與 ByteTrack)...")
 
     try:
         run_monitor(cap, ROI_POINTS, mqtt_client)
@@ -230,3 +367,4 @@ if __name__ == "__main__":
         cv2.destroyAllWindows()
         mqtt_client.loop_stop()
         mqtt_client.disconnect()
+        cap.release()
